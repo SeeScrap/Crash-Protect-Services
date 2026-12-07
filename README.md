@@ -186,11 +186,19 @@ flight log เขียนแบบ flush ลงดิสก์ทุกบร�
 
 ## 8. ตรวจสอบไฟล์ก่อนติดตั้ง
 
-`manifest.json` ในที่เก็บนี้มี SHA-256 ของไบนารีทุกไฟล์ ตรวจได้ด้วย
+`manifest.json` มี SHA-256 ของไบนารีทั้ง 4 ไฟล์ ตรวจทีเดียวทั้งหมดด้วย
 
 ```powershell
-Get-FileHash .\bin\CrashProtectSvc.exe -Algorithm SHA256
+$m = Get-Content .\manifest.json -Raw | ConvertFrom-Json
+$m.files | ForEach-Object {
+    $h = (Get-FileHash $_.path -Algorithm SHA256).Hash
+    '{0,-30} {1}' -f $_.path, $(if ($h -eq $_.sha256) { 'ตรง' } else { 'ไม่ตรง' })
+}
 ```
+
+**manifest ครอบคลุมเฉพาะ `.exe` และ `.dll`** โดยตั้งใจ — git แปลง line ending ของไฟล์ข้อความ
+(`.gitattributes` สั่งไว้เอง เพื่อให้ `.cmd` / `.ps1` ได้ CRLF ที่ Windows ต้องการ) ไฟล์ข้อความ
+ที่ clone ออกมาจึงไม่ตรง byte กับตอน build ส่วนไบนารี git ไม่แตะ — และไบนารีคือไฟล์ที่รันเป็น SYSTEM
 
 ไบนารีไม่ได้เซ็นด้วย code-signing certificate — Windows SmartScreen อาจเตือนตอนรันครั้งแรก
 

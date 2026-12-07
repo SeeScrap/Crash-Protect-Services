@@ -1,80 +1,31 @@
 {
   "product": "Crash_protect",
   "version": "1.0",
-  "builtUtc": "2026-12-07T02:28:18Z",
+  "builtUtc": "2026-12-07T02:39:22Z",
   "framework": ".NET Framework 4.8",
   "compiler": "14.8.10001.0",
   "contains": "compiled binaries and installer only; no source",
+  "hashNote": "Binaries only. Git normalises line endings in text files, so a checked-out .ps1, .cmd, .json or .md does not match the bytes that were built; the .exe and .dll files come back untouched.",
   "files": [
-    {
-      "path": "bin/config.json",
-      "bytes": 1230,
-      "sha256": "C4EF8381DD3F0480C37CCC4D5BAAB10921D07A0620F6AA2FC5245E270571AFCB"
-    },
     {
       "path": "bin/CrashProtectAgent.exe",
       "bytes": 9728,
-      "sha256": "367FA670301CED6EA714A3DF456890B18C144D3A5B6E5EC73A08C5C7C59600A4"
+      "sha256": "636356F21235E581F63F82F7AC5793BDDBD900FBDB850A7C0A3D2E439C299B0C"
     },
     {
       "path": "bin/CrashProtect.Common.dll",
       "bytes": 86528,
-      "sha256": "945E508312D53D5F3B093E40C69F1728CDAF14A6A3F74F18A1167CA4CABC5826"
+      "sha256": "77DBE7A551E82062B66DC5D6EF935A65A1A8E160F753F621B3F46C98DA974369"
     },
     {
       "path": "bin/crashprotect.exe",
       "bytes": 77312,
-      "sha256": "D32F795CE0E1621800E4D9E2A0F92F7363AF24F3723AB469FE5F7D874FA03DC9"
+      "sha256": "46C1A0BD39FB4E81BC4B2BA7D376410A36B1A5A6F39027A3DA7926C77A8E8F41"
     },
     {
       "path": "bin/CrashProtectSvc.exe",
       "bytes": 25600,
-      "sha256": "2E6189496B62A297EAB6D2EBFA39805A5423BCB9E6EC207772B5AB28F98F6A0C"
-    },
-    {
-      "path": "config.json",
-      "bytes": 1230,
-      "sha256": "C4EF8381DD3F0480C37CCC4D5BAAB10921D07A0620F6AA2FC5245E270571AFCB"
-    },
-    {
-      "path": ".gitattributes",
-      "bytes": 67,
-      "sha256": "C2CCF11D6D1196D85B428912E0277828090314EC2B85D15626E685381408A649"
-    },
-    {
-      "path": ".gitignore",
-      "bytes": 257,
-      "sha256": "A2CAA020FBE9ABB8859C14BBF798D8C32B270AC722AAC522FCA4AD0F574A5370"
-    },
-    {
-      "path": "Install.cmd",
-      "bytes": 2607,
-      "sha256": "2BDD70954060E32A9A8AEF49FB71DAFA5732319BCDAADB74027F65C85F2EAA91"
-    },
-    {
-      "path": "install.ps1",
-      "bytes": 22471,
-      "sha256": "9A9D2AA60C6F9B877CF0C375A05C14D80F3A42868000ECB3DF94B2F73F8DE8BA"
-    },
-    {
-      "path": "README.md",
-      "bytes": 16244,
-      "sha256": "FE750266C8BFC08307513CABB06E1FA6F176F419BF8F9C71718EBBD2EA80D531"
-    },
-    {
-      "path": "Status.cmd",
-      "bytes": 966,
-      "sha256": "9F4F93681D3EC670C51BC0E02D080819A7D54F8EE16B97F1B3F5B42F8EB004FE"
-    },
-    {
-      "path": "Uninstall.cmd",
-      "bytes": 1651,
-      "sha256": "2D9F4F31488F5683FBB28478FEFD70E9AFFA1C445C7DC020B133E6D6CDB37318"
-    },
-    {
-      "path": "uninstall.ps1",
-      "bytes": 8952,
-      "sha256": "3BF5CD34F66B159D6DC039B1AC3E5CBB36FBE8C3365499E90D804313DC5B3A06"
+      "sha256": "FFE70CFD30CFD6E698E550C0EE733018A6145DC8E03B72A2E64F2FAFA90ACC08"
     }
   ]
 }

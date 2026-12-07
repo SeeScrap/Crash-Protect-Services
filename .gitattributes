@@ -1,4 +1,7 @@
-*.exe binary
-*.dll binary
+# Windows scripts need CRLF: cmd.exe can mis-handle a .cmd file with bare LF
+# endings, and these two are the installer and the uninstaller.
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+
+# C# sources are built by csc.exe on Windows; keep them consistent too.
+*.cs  text eol=crlf

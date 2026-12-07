@@ -78,8 +78,18 @@ $serviceName = 'CrashProtect'
 $taskName    = 'CrashProtect Agent'
 $dataDir     = Join-Path $env:ProgramData 'CrashProtect'
 
-$source    = $PSScriptRoot
+$source = $PSScriptRoot
+
+# Two layouts have to work: a source checkout or a package, where the binaries
+# sit in bin\, and the installed copy, where they sit beside this script. Without
+# this, running Install.cmd from C:\Program Files\Crash_protect to repair an
+# installation failed on "missing bin\CrashProtectSvc.exe" - the one place it is
+# most likely to be run from after something has gone wrong.
 $sourceBin = Join-Path $source 'bin'
+if (-not (Test-Path (Join-Path $sourceBin 'CrashProtectSvc.exe')) -and
+         (Test-Path (Join-Path $source 'CrashProtectSvc.exe'))) {
+    $sourceBin = $source
+}
 
 if ($InPlace) { $InstallDir = $source }
 $targetBin  = if ($InPlace) { $sourceBin } else { $InstallDir }
@@ -155,32 +165,111 @@ function Copy-Payload {
     Files already gets this right by inheritance; setting it outright means a custom
     -InstallDir on a user-writable path cannot quietly be weaker.
 #>
+<#
+    Replaces a folder's ACL, correctly, and is the only place allowed to do it.
+
+    The rule this encodes, which cost two broken installs to learn:
+
+        NEVER pass /T together with an ACE carrying (OI) or (CI).
+
+    Those are inheritance flags - they say what children should receive, not what
+    the object itself grants. /T walks the tree and writes the same ACE onto every
+    child, and on a file an (OI)(CI) ACE is inherit-only, granting nothing. The
+    first time this locked everyone out of the install folder's binaries. The
+    second time it left C:\ProgramData\CrashProtect\config.json with a single
+    Users:(WD,AD) entry and no SYSTEM at all, so the service could not read its
+    own configuration and would not start.
+
+    The correct shape is: reset children so they inherit, then set the folder's
+    own ACL without /T, and let inheritance do the rest.
+
+    $FolderOnly entries are applied to the directory alone - used for rights that
+    must not reach the files inside it, such as "may create a file here".
+#>
+function Set-FolderAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]   $Path,
+        [Parameter(Mandatory = $true)][string[]] $Inheritable,   # e.g. '*S-1-5-18:(OI)(CI)(F)'
+        [string[]] $FolderOnly = @(),                            # e.g. '*S-1-5-32-545:(WD,AD)'
+        [string]   $Owner = '*S-1-5-32-544'
+    )
+
+    # 1. Ownership first, and the order is the whole point.
+    #
+    # A CREATOR OWNER entry does not mean "whoever installed this". It resolves,
+    # per file, to that file's owner at the moment inheritance is applied. The
+    # installer runs elevated but as a human account, so every file it creates is
+    # owned by that account - and config.json duly came back with
+    # USER\<account>: FullControl, inherited, which is exactly the hole the split
+    # was meant to close.
+    #
+    # Moving ownership to Administrators before anything is granted makes the
+    # existing files resolve to Administrators. Files an ordinary user creates
+    # afterwards - DISABLE, SIMULATE - still resolve to that user, so they can
+    # still remove their own kill switch. Doing this last, as the first version
+    # did, is too late: the entries have already been written.
+    if ($Owner) {
+        Invoke-Native icacls.exe @($Path, '/setowner', $Owner, '/T', '/C') -AllowFailure | Out-Null
+    }
+
+    # 2. Children drop their own entries and take whatever the folder hands down.
+    Invoke-Native icacls.exe @($Path, '/reset', '/T', '/C') -AllowFailure | Out-Null
+
+    # 3. The folder's own ACL. No /T - see above.
+    $args = @($Path, '/inheritance:r')
+    foreach ($a in $Inheritable) { $args += '/grant:r'; $args += $a }
+    Invoke-Native icacls.exe $args -AllowFailure | Out-Null
+
+    # 4. Rights for the directory object only, added without replacing the rest.
+    foreach ($a in $FolderOnly) {
+        Invoke-Native icacls.exe @($Path, '/grant', $a) -AllowFailure | Out-Null
+    }
+}
+
+<#
+    Confirms SYSTEM and Administrators still have full control of a file, and
+    reports anyone else who can write it.
+
+    Returns $null when the file is in the expected state, or a sentence saying
+    what is wrong. The SYSTEM half is not pedantry: the service runs as
+    LocalSystem, and an ACL that locks SYSTEM out of config.json stops the
+    watchdog from starting at all.
+#>
+function Test-FileAcl {
+    param([Parameter(Mandatory = $true)][string] $File)
+
+    try { $acl = Get-Acl $File } catch { return "could not read the ACL of $File : $($_.Exception.Message)" }
+
+    $full = [Security.AccessControl.FileSystemRights]::FullControl
+    foreach ($who in @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators')) {
+        $has = @($acl.Access | Where-Object {
+            $_.AccessControlType -eq 'Allow' -and
+            $_.IdentityReference.Value -eq $who -and
+            ($_.FileSystemRights -band $full) -eq $full
+        })
+        if ($has.Count -eq 0) { return "$who has no full control of $File" }
+    }
+
+    $allowed = @('BUILTIN\Administrators', 'NT AUTHORITY\SYSTEM', 'NT SERVICE\TrustedInstaller')
+    $writers = @($acl.Access | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and
+        ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData) -ne 0 -and
+        ($allowed -notcontains $_.IdentityReference.Value)
+    })
+    if ($writers.Count -gt 0) {
+        return ("$File is writable by " + (($writers | ForEach-Object { $_.IdentityReference.Value }) -join ', '))
+    }
+    return $null
+}
+
 function Protect-InstallDir {
-    # Ownership first, and this is not a formality.
-    #
-    # An owner always holds WRITE_DAC implicitly, whatever the DACL says, so an
-    # owner who is an ordinary user can simply grant themselves write access again.
-    # The installer runs elevated but as a human account, so without this the owner
-    # of everything here is that account.
-    Invoke-Native icacls.exe @($InstallDir, '/setowner', '*S-1-5-32-544', '/T', '/C') -AllowFailure | Out-Null
-
-    # Children next: drop any explicit entries of their own so they take whatever
-    # the folder hands down.
-    Invoke-Native icacls.exe @($InstallDir, '/reset', '/T', '/C') -AllowFailure | Out-Null
-
-    # Then the folder's own ACL, marked inheritable - and deliberately WITHOUT /T.
-    #
-    # (OI) and (CI) are inheritance flags: they describe what children should get,
-    # not what the thing itself grants. Applied to a file - which is what /T does -
-    # icacls writes them as an inherit-only entry, and an inherit-only entry grants
-    # nothing at all on the file that carries it. The first version of this function
-    # had /T, and the result was an install folder whose own binaries could not be
-    # read by anybody, including the installer two lines later.
-    Invoke-Native icacls.exe @($InstallDir, '/inheritance:r',
-        '/grant:r', '*S-1-5-32-544:(OI)(CI)(F)',    # BUILTIN\Administrators - full
-        '/grant:r', '*S-1-5-18:(OI)(CI)(F)',        # NT AUTHORITY\SYSTEM - full
-        '/grant:r', '*S-1-5-32-545:(OI)(CI)(RX)'    # BUILTIN\Users - read + execute
-        ) -AllowFailure | Out-Null
+    # Administrators and SYSTEM may write; everyone else may only run what is here.
+    # Nothing is folder-only: the files are exactly what needs protecting.
+    Set-FolderAcl -Path $InstallDir -Inheritable @(
+        '*S-1-5-32-544:(OI)(CI)(F)',    # BUILTIN\Administrators
+        '*S-1-5-18:(OI)(CI)(F)',        # NT AUTHORITY\SYSTEM
+        '*S-1-5-32-545:(OI)(CI)(RX)'    # BUILTIN\Users - read + execute
+    )
 
     # Prove a file in there can actually be opened, rather than trusting that the
     # flags meant what they looked like. This is the check that would have caught
@@ -188,26 +277,18 @@ function Protect-InstallDir {
     try {
         [IO.File]::OpenRead($cliExe).Dispose()
 
-        # Readable is only half of it. The point of this function is that nobody
-        # outside Administrators and SYSTEM can WRITE here, so check that too -
-        # the installer runs elevated and cannot try it as an ordinary user, but it
-        # can read back who was granted what.
-        $acl = Get-Acl $InstallDir
-        # TrustedInstaller is Windows' own servicing identity and is already
-        # SYSTEM-equivalent; flagging it would be noise, not a finding.
-        $allowed = @('BUILTIN\Administrators', 'NT AUTHORITY\SYSTEM', 'NT SERVICE\TrustedInstaller')
-        $writers = @($acl.Access | Where-Object {
-            $_.AccessControlType -eq 'Allow' -and
-            ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData) -ne 0 -and
-            ($allowed -notcontains $_.IdentityReference.Value)
-        })
-
-        if ($acl.Owner -ne 'BUILTIN\Administrators') {
-            Warn "owner is $($acl.Owner), not BUILTIN\Administrators - an owner can always grant itself write access"
+        # Readable is only half of it. Checked on the binary itself rather than on
+        # the folder, because an inherited entry can look right on the directory
+        # and resolve to something else on the file underneath it - which is
+        # exactly how a CREATOR OWNER entry handed the installing account full
+        # control of every file here once already.
+        $problem = Test-FileAcl -File $cliExe
+        $owner = (Get-Acl $InstallDir).Owner
+        if ($owner -ne 'BUILTIN\Administrators') {
+            Warn "owner is $owner, not BUILTIN\Administrators - an owner can always grant itself write access"
         }
-        if ($writers.Count -gt 0) {
-            Warn "these can still write to $InstallDir :"
-            $writers | ForEach-Object { Warn "    $($_.IdentityReference.Value)" }
+        if ($problem) {
+            Warn "permissions are not what they should be: $problem"
             Warn "a LocalSystem service loads its code from here, so that is a way to run code as SYSTEM"
         } else {
             Ok "permissions set and verified: only administrators and SYSTEM may write, users may only run"
@@ -341,6 +422,17 @@ if ($Refresh) {
     Step "refreshing the installed copy at $InstallDir"
     Stop-Everything
     Copy-Payload
+
+    # Re-apply the ACL, every time, because Copy-Payload took it away.
+    #
+    # Copy-Payload clears explicit entries with icacls /reset so a repair can
+    # overwrite files it would otherwise be locked out of. That also throws away
+    # the hardening - the folder goes back to inheriting from Program Files, which
+    # hands Full control to whoever created it via CREATOR OWNER. A -Refresh that
+    # skipped this left the service's own binaries writable by an unelevated user
+    # until the next full install, and nothing said so.
+    Protect-InstallDir
+
     Start-Service -Name $serviceName
     Start-Sleep -Seconds 2
     try { Start-ScheduledTask -TaskName $taskName -ErrorAction Stop } catch {
@@ -400,13 +492,33 @@ if ($Recover) {
     Warn "mode set to Recover - the ladder is armed, including the automatic reboot"
 }
 
-# Modify, not just read: an unelevated user has to be able to create the DISABLE
-# kill switch, arm a rehearsal with 'test --simulate', and let 'analyze' write its
-# report. This folder is created by the installer, so the user is not its owner and
-# would otherwise get no write access at all - which would leave the emergency
-# brake reachable only from an administrator prompt.
+# Modify over the whole tree: an unelevated user has to be able to create the
+# DISABLE kill switch, arm a rehearsal with 'test --simulate', and let 'analyze'
+# write its report. The folder is created by the installer, so the user is not
+# its owner and would otherwise get no write access at all - which would leave
+# the emergency brake reachable only from an administrator prompt.
+#
+# KNOWN ISSUE, accepted deliberately: this also lets any user of this machine
+# edit config.json, and so arm Recover, drop uiStallSeconds to a second or empty
+# neverKill. Two attempts at splitting the rights - read everywhere, create files
+# in the root only, write inside reports\ - both broke the install instead: once
+# by passing /T alongside (OI)(CI) and leaving config.json with no SYSTEM entry
+# at all, and once because a CREATOR OWNER entry resolves per file to that file's
+# owner, which for everything the installer creates is the human account that ran
+# it. The split is worth having only on a machine with more than one account, and
+# it is not worth an installer that can lock the service out of its own
+# configuration. The install folder, which holds the code that runs as SYSTEM, is
+# hardened properly - see Protect-InstallDir.
 Invoke-Native icacls.exe @($dataDir, '/grant', '*S-1-5-32-545:(OI)(CI)(M)', '/T', '/C') -AllowFailure | Out-Null
-Ok "runtime directory prepared"
+
+# The kill switch is the one thing here that must work without elevation.
+try {
+    $probe = Join-Path $dataDir 'acl-probe.tmp'
+    [IO.File]::WriteAllText($probe, 'x'); [IO.File]::Delete($probe)
+    Ok "runtime directory prepared; the DISABLE kill switch is reachable without elevation"
+} catch {
+    Warn "could not create a file in $dataDir - the DISABLE kill switch may need administrator rights"
+}
 
 # --- event log source -------------------------------------------------------
 try {

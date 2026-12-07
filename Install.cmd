@@ -26,11 +26,17 @@ if %errorlevel% neq 0 (
     exit /b 0
 )
 
-if not exist "bin\CrashProtectSvc.exe" (
+rem  Three layouts reach this point: a checkout or package with bin\, the
+rem  installed copy with the binaries beside this file, and a folder with
+rem  neither. Only the last one is an error. Repairing an installation by
+rem  running Install.cmd from C:\Program Files\Crash_protect used to fail here,
+rem  which is the place it is most likely to be run from after trouble.
+if not exist "bin\CrashProtectSvc.exe" if not exist "CrashProtectSvc.exe" (
     if not exist "build.ps1" (
         echo ===============================================
-        echo  This folder has neither bin\CrashProtectSvc.exe
-        echo  nor build.ps1, so there is nothing to install.
+        echo  This folder has no CrashProtectSvc.exe, no
+        echo  bin\CrashProtectSvc.exe and no build.ps1, so
+        echo  there is nothing to install.
         echo.
         echo  Copy the whole packaged folder, not just this
         echo  one file.

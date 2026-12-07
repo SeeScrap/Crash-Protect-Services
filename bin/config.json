@@ -1,0 +1,27 @@
+{
+  "_comment": "Crash_protect runtime configuration. The service re-reads this file when it changes; no restart needed. Set mode to Recover only after a day or two of clean Observe data.",
+
+  "mode": "Observe",
+
+  "sampleIntervalMs": 1000,
+  "uiStallSeconds": 8,
+  "consecutiveStallSamples": 15,
+  "minUptimeBeforeActionSeconds": 180,
+
+  "ladder": {
+    "step1_beepAndLog":  { "enabled": true, "waitSeconds": 5 },
+    "step2_restartDwm":  { "enabled": true, "waitSeconds": 10 },
+    "step3_resetGpu":    { "enabled": true, "waitSeconds": 15, "adapters": "auto" },
+    "step4_killGpuHog":  { "enabled": true, "waitSeconds": 10 },
+    "step5_cleanReboot": { "enabled": true, "waitSeconds": 60 }
+  },
+
+  "_neverKill_note": "This list replaces the defaults, so removing a name here really removes it. Session-critical processes (csrss, winlogon, wininit, smss, services, lsass, System, Registry) and Crash_protect's own two binaries are protected regardless and cannot be removed.",
+  "neverKill": [
+    "dwm", "explorer", "svchost", "fontdrvhost", "memory compression"
+  ],
+
+  "rebootLimits": { "perHour": 1, "perDay": 3 },
+  "bootLoopBreaker": { "dirtyShutdowns": 2, "windowMinutes": 30 },
+  "flightLog": { "retentionDays": 14 }
+}

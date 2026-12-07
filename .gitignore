@@ -1,0 +1,19 @@
+# This repository holds built artifacts only. Source lives elsewhere.
+*.cs
+*.pdb
+src/
+tests/
+build.ps1
+Package.ps1
+Release.ps1
+
+# Runtime output, if anyone runs from here
+dist/
+flight/
+reports/
+*.jsonl
+state.json
+rollback.json
+service.log
+DISABLE
+SIMULATE

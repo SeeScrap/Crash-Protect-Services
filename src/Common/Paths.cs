@@ -41,10 +41,26 @@ namespace CrashProtect
 
         public static bool IsLocalNamespace { get { return _localNamespace; } }
 
+        private static string _rootOverride;
+
+        /// <summary>
+        /// Redirects every runtime path into a temporary folder, for the self
+        /// test only. Without it, testing the DISABLE kill switch would mean
+        /// creating and deleting the real one on a machine the watchdog is
+        /// guarding - which is exactly the file nobody should be guessing about.
+        /// Null restores the real location.
+        /// </summary>
+        public static string RootOverride
+        {
+            get { return _rootOverride; }
+            set { _rootOverride = value; }
+        }
+
         public static string Root
         {
             get
             {
+                if (!string.IsNullOrEmpty(_rootOverride)) return _rootOverride;
                 return Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                     "CrashProtect");

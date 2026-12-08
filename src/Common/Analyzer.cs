@@ -196,14 +196,38 @@ namespace CrashProtect
             try { return Path.GetFileName(path.Trim()); } catch (Exception) { return path; }
         }
 
+        /// <summary>Reachable from the self test; see SessionContaining.</summary>
+        public static BootSession SessionContainingForTest(AnalysisResult r, DateTime when)
+        {
+            return SessionContaining(r, when);
+        }
+
         private static BootSession SessionContaining(AnalysisResult r, DateTime when)
         {
+            // Strict containment first.
+            //
+            // Scanning newest-first and allowing a 90-second lead in the same pass
+            // meant the newer session always won the overlap: anything in the last
+            // 90 seconds of a session fell inside the next session's lead and was
+            // attributed to the boot that followed it. Event 1074 - the record of
+            // who asked for the shutdown - therefore landed on the session that
+            // started afterwards rather than the one being shut down.
+            //
+            // So: if an event happened inside a session, it belongs to that
+            // session, and the lead is only consulted when it belongs to none.
             for (int i = r.Sessions.Count - 1; i >= 0; i--)
             {
                 BootSession s = r.Sessions[i];
-                // Allow a small lead: the boot burst can predate event 6005 by seconds.
-                if (when >= s.StartLocal.AddSeconds(-90) &&
-                    (!s.EndLocal.HasValue || when < s.EndLocal.Value.AddSeconds(-90)))
+                if (when >= s.StartLocal && (!s.EndLocal.HasValue || when < s.EndLocal.Value))
+                    return s;
+            }
+
+            // Nothing contains it. The boot burst can predate event 6005 by
+            // seconds, so an event just before a session started belongs to it.
+            for (int i = r.Sessions.Count - 1; i >= 0; i--)
+            {
+                BootSession s = r.Sessions[i];
+                if (when >= s.StartLocal.AddSeconds(-90) && when < s.StartLocal)
                     return s;
             }
             return null;

@@ -103,7 +103,9 @@ $Version = $binVersion
 Ok "version $Version, as reported by the binary itself"
 
 # --- lay it out -------------------------------------------------------------
-if (Test-Path $OutDir) { Remove-Item $OutDir -Recurse -Force }
+. (Join-Path $root 'tools\SafeRemove.ps1')
+$OutDir = Assert-SafeOutputDir -Path $OutDir -ScriptRoot $root -Purpose 'release output'
+Reset-OutputDir -Path $OutDir
 New-Item -ItemType Directory -Force -Path (Join-Path $OutDir 'bin') | Out-Null
 
 foreach ($b in $binaries) { Copy-Item (Join-Path $bin $b) (Join-Path $OutDir "bin\$b") -Force }
@@ -128,6 +130,7 @@ Ok "binaries, installer, config and README"
 # git will not take it.
 $gitignore = @'
 # This repository holds built artifacts only. Source lives elsewhere.
+.crashprotect-generated
 *.cs
 *.pdb
 src/
@@ -215,7 +218,7 @@ $leaks = Get-ChildItem $OutDir -Recurse -File |
          Where-Object { $_.Extension -in @('.cs', '.pdb') -or $_.Name -eq 'build.ps1' }
 if ($leaks) {
     $names = ($leaks | ForEach-Object { $_.Name }) -join ', '
-    Remove-Item $OutDir -Recurse -Force
+    Remove-Item -LiteralPath $OutDir -Recurse -Force
     throw "the release folder contained source or symbols ($names) - nothing was written"
 }
 Ok "verified: no .cs, no .pdb, no build script"
@@ -235,7 +238,7 @@ foreach ($f in (Get-ChildItem (Join-Path $OutDir 'bin') -File)) {
     }
 }
 if ($pathLeaks.Count -gt 0) {
-    Remove-Item $OutDir -Recurse -Force
+    Remove-Item -LiteralPath $OutDir -Recurse -Force
     throw ("a binary still carries a build path, which would publish the build machine's " +
            "folder layout:`n  " + ($pathLeaks -join "`n  ") + "`nnothing was written")
 }
@@ -250,7 +253,7 @@ if ($Zip) {
 }
 
 # --- tidy up ----------------------------------------------------------------
-try { if (Test-Path $bin) { Remove-Item $bin -Recurse -Force } } catch { }
+try { if (Test-Path $bin) { Remove-Item -LiteralPath $bin -Recurse -Force } } catch { }
 
 # --- report -----------------------------------------------------------------
 $all   = @(Get-ChildItem $OutDir -Recurse -File -Force)

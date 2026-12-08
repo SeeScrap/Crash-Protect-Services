@@ -58,6 +58,119 @@ namespace CrashProtect
         private const string GraphicsDrivers = @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
         private const string PowerKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Power";
 
+        /// <summary>
+        /// Every (subkey, name) this program is ever allowed to write or delete.
+        ///
+        /// rollback.json lives in ProgramData, which ordinary users can write so
+        /// that the DISABLE kill switch stays reachable without elevation. Rollback
+        /// then reads that file and acted on whatever key and value name it found,
+        /// with administrator rights, because uninstalling runs elevated. Anything
+        /// able to write one file as the logged-on user could therefore wait for a
+        /// routine uninstall and have its own HKLM value written for it.
+        ///
+        /// The fix is not a permission: it is refusing to touch anything this
+        /// program did not put there. Built from Items() with every optional group
+        /// included, so a rollback still works whether or not -Tdr or
+        /// -NoFastStartup were used when hardening was applied.
+        /// </summary>
+        public static bool IsManaged(string subKey, string name)
+        {
+            if (string.IsNullOrEmpty(subKey) || string.IsNullOrEmpty(name)) return false;
+            foreach (HardenItem it in Items(true, true))
+            {
+                if (string.Equals(it.SubKey, subKey, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(it.Name, name, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Whether one rollback entry may be acted on, or the reason it may not.
+        ///
+        /// Separated from Rollback so the refusal can be tested. It was not, and
+        /// a mutation that deleted the check from the caller passed the whole
+        /// suite: the tests proved the allowlist could answer correctly, not that
+        /// anything asked it.
+        /// </summary>
+
+        public static string WhyNotRollbackable(Dictionary<string, object> entry)
+        {
+            if (entry == null) return "the entry is not an object";
+
+            string sub = JsonReader.Str(entry, "key", null);
+            string name = JsonReader.Str(entry, "name", null);
+            if (string.IsNullOrEmpty(sub) || string.IsNullOrEmpty(name))
+                return "the entry has no key or no value name";
+
+            if (!IsManaged(sub, name))
+                return "the rollback record names " + sub + " -> " + name + ", which Crash_protect does not manage";
+
+            return null;
+        }
+
+        /// <summary>
+        /// Walks the rollback entries and applies the ones that are allowed,
+        /// through the writer and remover it is given.
+        ///
+        /// Taking those as arguments is what makes the refusal testable. With the
+        /// registry calls hard-wired, the only thing a test could reach was the
+        /// decision function - so deleting the call to it from this loop broke
+        /// nothing that was being checked, which is precisely the mistake worth
+        /// catching here. Returns { restored, removed, failed }.
+        /// </summary>
+        public static int[] ApplyRollbackEntries(object[] entries,
+                                                 Action<string, string, int> write,
+                                                 Action<string, string> delete)
+        {
+            int restored = 0, removed = 0, failed = 0;
+            if (entries == null) return new int[] { 0, 0, 0 };
+
+            foreach (object o in entries)
+            {
+                var e = o as Dictionary<string, object>;
+                if (e == null) continue;
+
+                // Refuse anything this program never managed. Loudly: a rollback
+                // file carrying an entry for some other registry value did not get
+                // there by accident, and the person running an elevated uninstall
+                // is the one who needs to know.
+                string refusal = WhyNotRollbackable(e);
+                if (refusal != null)
+                {
+                    Console.Error.WriteLine("  REFUSED   " + refusal);
+                    failed++;
+                    continue;
+                }
+
+                string sub = JsonReader.Str(e, "key", null);
+                string name = JsonReader.Str(e, "name", null);
+                bool had = JsonReader.Bool(e, "had", false);
+
+                try
+                {
+                    if (had)
+                    {
+                        write(sub, name, JsonReader.Int(e, "value", 0));
+                        Console.WriteLine("  restored  " + name + " = " + JsonReader.Int(e, "value", 0));
+                        restored++;
+                    }
+                    else
+                    {
+                        delete(sub, name);
+                        Console.WriteLine("  removed   " + name + "   (it did not exist before)");
+                        removed++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("  FAILED    " + sub + " -> " + name + " : " + Logx.Describe(ex));
+                    failed++;
+                }
+            }
+            return new int[] { restored, removed, failed };
+        }
+
         public static List<HardenItem> Items(bool includeTdr, bool includeFastStartup)
         {
             var list = new List<HardenItem>();
@@ -162,35 +275,71 @@ namespace CrashProtect
             var record = new List<string>();
             int changed = 0, already = 0, failed = 0;
 
-            foreach (HardenItem it in items)
+            // The whole loop is wrapped so that SaveRollback runs in the finally.
+            // Whatever stops this half way through, the undo list for the keys
+            // already written has to reach the disk - that list is the only way
+            // back, and dropping it is worse than not having started.
+            try
             {
-                object before = Read(it.SubKey, it.Name);
-                if (before != null && Convert.ToInt32(before, CultureInfo.InvariantCulture) == it.Value)
+                foreach (HardenItem it in items)
                 {
-                    Console.WriteLine("  already set   " + it.Name + " = " + it.Value);
-                    already++;
-                    continue;
-                }
+                    object before = Read(it.SubKey, it.Name);
 
-                // Record the prior state before touching anything, so a failure
-                // half way through still leaves a complete undo list.
-                record.Add(RollbackEntry(it.SubKey, it.Name, before));
+                    // Everything about this item runs inside its own try. One
+                    // pre-existing value of an unexpected type used to abort the
+                    // entire apply, from outside any catch, after earlier keys had
+                    // been changed.
+                    try
+                    {
+                        if (before != null &&
+                            Convert.ToInt32(before, CultureInfo.InvariantCulture) == it.Value)
+                        {
+                            Console.WriteLine("  already set   " + it.Name + " = " + it.Value);
+                            already++;
+                            continue;
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // Not comparable to an int, so it is not already set. Fall
+                        // through and let the undo-record step decide.
+                    }
 
-                try
-                {
-                    Write(it.SubKey, it.Name, it.Value);
-                    Console.WriteLine("  set           " + it.Name + " = " + it.Value +
-                                      "   (was " + (before == null ? "unset" : before.ToString()) + ")");
-                    changed++;
-                }
-                catch (Exception ex)
-                {
-                    Console.Error.WriteLine("  FAILED        " + it.SubKey + " \\ " + it.Name + " : " + Logx.Describe(ex));
-                    failed++;
+                    // No undo record, no change. A value whose current contents
+                    // cannot be written back is one this program must leave alone,
+                    // because applying it would be a one-way door.
+                    string undo = RollbackEntry(it.SubKey, it.Name, before);
+                    if (undo == null)
+                    {
+                        Console.Error.WriteLine("  SKIPPED       " + it.SubKey + " \\ " + it.Name +
+                                                " : its current value (" + Describe(before) +
+                                                ") cannot be recorded for rollback, so it was not changed");
+                        failed++;
+                        continue;
+                    }
+                    record.Add(undo);
+
+                    try
+                    {
+                        Write(it.SubKey, it.Name, it.Value);
+                        Console.WriteLine("  set           " + it.Name + " = " + it.Value +
+                                          "   (was " + (before == null ? "unset" : before.ToString()) + ")");
+                        changed++;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine("  FAILED        " + it.SubKey + " \\ " + it.Name + " : " + Logx.Describe(ex));
+                        failed++;
+                        // The undo entry stays in the record: it describes a value
+                        // this run intended to change, and a later rollback putting
+                        // it back to what it already is costs nothing.
+                    }
                 }
             }
-
-            if (record.Count > 0) SaveRollback(record);
+            finally
+            {
+                if (record.Count > 0) SaveRollback(record);
+            }
 
             Console.WriteLine();
             Console.WriteLine("  " + changed + " changed, " + already + " already correct, " + failed + " failed");
@@ -247,38 +396,8 @@ namespace CrashProtect
                 return 1;
             }
 
-            int restored = 0, removed = 0, failed = 0;
-            foreach (object o in arr)
-            {
-                var e = o as Dictionary<string, object>;
-                if (e == null) continue;
-
-                string sub = JsonReader.Str(e, "key", null);
-                string name = JsonReader.Str(e, "name", null);
-                bool had = JsonReader.Bool(e, "had", false);
-                if (string.IsNullOrEmpty(sub) || string.IsNullOrEmpty(name)) continue;
-
-                try
-                {
-                    if (had)
-                    {
-                        Write(sub, name, JsonReader.Int(e, "value", 0));
-                        Console.WriteLine("  restored  " + name + " = " + JsonReader.Int(e, "value", 0));
-                        restored++;
-                    }
-                    else
-                    {
-                        Delete(sub, name);
-                        Console.WriteLine("  removed   " + name + "   (it did not exist before)");
-                        removed++;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Console.Error.WriteLine("  FAILED    " + sub + " \\ " + name + " : " + Logx.Describe(ex));
-                    failed++;
-                }
-            }
+            var counts = ApplyRollbackEntries(arr, Write, Delete);
+            int restored = counts[0], removed = counts[1], failed = counts[2];
 
             if (failed == 0)
             {
@@ -302,8 +421,8 @@ namespace CrashProtect
         {
             try
             {
-                using (RegistryKey k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Default)
-                                                  .OpenSubKey(subKey, false))
+                using (RegistryKey root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Default))
+                using (RegistryKey k = root.OpenSubKey(subKey, false))
                 {
                     return k == null ? null : k.GetValue(name);
                 }
@@ -313,8 +432,8 @@ namespace CrashProtect
 
         private static void Write(string subKey, string name, int value)
         {
-            using (RegistryKey k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Default)
-                                              .CreateSubKey(subKey))
+            using (RegistryKey root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Default))
+            using (RegistryKey k = root.CreateSubKey(subKey))
             {
                 if (k == null) throw new IOException("cannot open or create " + subKey);
                 k.SetValue(name, value, RegistryValueKind.DWord);
@@ -323,29 +442,127 @@ namespace CrashProtect
 
         private static void Delete(string subKey, string name)
         {
-            using (RegistryKey k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Default)
-                                              .OpenSubKey(subKey, true))
+            using (RegistryKey root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Default))
+            using (RegistryKey k = root.OpenSubKey(subKey, true))
             {
                 if (k == null) return;
                 if (k.GetValue(name) != null) k.DeleteValue(name, false);
             }
         }
 
+        /// <summary>
+        /// The undo record for one value, or null when the value that is there now
+        /// cannot be expressed as one.
+        ///
+        /// Returning null rather than throwing is the point. Convert.ToInt32 on a
+        /// REG_SZ that is not a number, a REG_BINARY, or a number outside Int32
+        /// throws, and this used to be called outside the per-item try - so one
+        /// odd pre-existing value aborted the whole apply after earlier keys had
+        /// already been written, and SaveRollback was never reached. The undo list
+        /// for the changes already made was built and then dropped on the floor.
+        /// </summary>
         private static string RollbackEntry(string subKey, string name, object before)
+        {
+            if (before == null) return RollbackEntryAbsent(subKey, name);
+            try
+            {
+                return RollbackEntryRaw(subKey, name,
+                    Convert.ToInt32(before, CultureInfo.InvariantCulture));
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static string RollbackEntryRaw(string subKey, string name, int value)
         {
             var sb = new StringBuilder("{");
             sb.Append("\"key\":").Append(JsonWriter.Quote(subKey));
             sb.Append(",\"name\":").Append(JsonWriter.Quote(name));
-            if (before == null)
-            {
-                sb.Append(",\"had\":false");
-            }
-            else
-            {
-                sb.Append(",\"had\":true,\"value\":")
-                  .Append(Convert.ToInt32(before, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture));
-            }
+            sb.Append(",\"had\":true,\"value\":")
+              .Append(value.ToString(CultureInfo.InvariantCulture));
             return sb.Append('}').ToString();
+        }
+
+        /// <summary>A registry value's type and content, for a message to a human.</summary>
+        private static string Describe(object v)
+        {
+            if (v == null) return "unset";
+            string text;
+            try
+            {
+                var bytes = v as byte[];
+                text = bytes != null ? bytes.Length + " bytes" : Convert.ToString(v, CultureInfo.InvariantCulture);
+            }
+            catch (Exception) { text = "?"; }
+            if (text != null && text.Length > 40) text = text.Substring(0, 40) + "...";
+            return v.GetType().Name + " " + text;
+        }
+
+        private static string RollbackEntryAbsent(string subKey, string name)
+        {
+            var sb = new StringBuilder("{");
+            sb.Append("\"key\":").Append(JsonWriter.Quote(subKey));
+            sb.Append(",\"name\":").Append(JsonWriter.Quote(name));
+            sb.Append(",\"had\":false");
+            return sb.Append('}').ToString();
+        }
+
+        /// <summary>
+        /// The entries already on disk, re-emitted from parsed values and filtered
+        /// to the ones this program manages. Anything else is dropped here rather
+        /// than carried forward, so a tampered file cannot survive an apply and be
+        /// waiting for the next rollback.
+        /// </summary>
+        private static List<string> ReadExistingRollback()
+        {
+            var result = new List<string>();
+            try
+            {
+                if (!File.Exists(Paths.RollbackFile)) return result;
+
+                Dictionary<string, object> root = JsonReader.ParseFile(Paths.RollbackFile);
+                object entriesObj;
+                if (!root.TryGetValue("entries", out entriesObj)) return result;
+                var arr = entriesObj as object[];
+                if (arr == null) return result;
+
+                foreach (object o in arr)
+                {
+                    var e = o as Dictionary<string, object>;
+                    if (e == null) continue;
+
+                    string sub = JsonReader.Str(e, "key", null);
+                    string name = JsonReader.Str(e, "name", null);
+                    if (!IsManaged(sub, name)) continue;
+
+                    if (JsonReader.Bool(e, "had", false))
+                        result.Add(RollbackEntryRaw(sub, name, JsonReader.Int(e, "value", 0)));
+                    else
+                        result.Add(RollbackEntryAbsent(sub, name));
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("  WARNING: the existing rollback record could not be read and was not " +
+                                        "carried forward: " + Logx.Describe(ex));
+            }
+            return result;
+        }
+
+        /// <summary>The (key, name) an entry refers to, or null if it has neither.</summary>
+        private static string RollbackKeyOf(string entryJson)
+        {
+            try
+            {
+                Dictionary<string, object> d = JsonReader.Parse(entryJson);
+                string sub = JsonReader.Str(d, "key", null);
+                string name = JsonReader.Str(d, "name", null);
+                if (string.IsNullOrEmpty(sub) || string.IsNullOrEmpty(name)) return null;
+                return sub.ToUpperInvariant() + "\u0000" + name.ToUpperInvariant();
+            }
+            catch (Exception) { return null; }
         }
 
         private static void SaveRollback(List<string> entries)
@@ -354,19 +571,33 @@ namespace CrashProtect
             {
                 Paths.EnsureRuntimeDirs();
 
-                // Merge with any earlier record so two partial applies can both be undone.
+                // Merge with any earlier record so two partial applies can both be
+                // undone - by parsing it, not by scraping the text between the
+                // first '[' and the last ']'. The old version copied that span
+                // through verbatim, so whatever a writer had put in the file came
+                // back out of it, and a malformed span corrupted the whole record.
+                //
+                // Earlier entries win. The first time a value is touched is the
+                // only time its true original is visible; a second apply would see
+                // the value this program already wrote, and keeping that would roll
+                // back to the hardened setting instead of the user's.
+                var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 var merged = new List<string>();
-                if (File.Exists(Paths.RollbackFile))
+
+                foreach (string raw in ReadExistingRollback())
                 {
-                    string old = File.ReadAllText(Paths.RollbackFile);
-                    int s = old.IndexOf('['), e = old.LastIndexOf(']');
-                    if (s >= 0 && e > s)
-                    {
-                        string inner = old.Substring(s + 1, e - s - 1).Trim();
-                        if (inner.Length > 0) merged.Add(inner);
-                    }
+                    string key = RollbackKeyOf(raw);
+                    if (key == null || seen.ContainsKey(key)) continue;
+                    seen[key] = raw;
+                    merged.Add(raw);
                 }
-                merged.AddRange(entries);
+                foreach (string raw in entries)
+                {
+                    string key = RollbackKeyOf(raw);
+                    if (key == null || seen.ContainsKey(key)) continue;
+                    seen[key] = raw;
+                    merged.Add(raw);
+                }
 
                 var sb = new StringBuilder();
                 sb.Append("{\"appliedUtc\":").Append(JsonWriter.Quote(JsonWriter.Stamp(DateTime.UtcNow)));

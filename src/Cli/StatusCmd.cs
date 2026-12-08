@@ -152,8 +152,8 @@ namespace CrashProtect
             WatchdogState st = StateStore.Load();
             Console.WriteLine();
             Console.WriteLine("  GOVERNOR");
-            Console.WriteLine("    auto reboots   " + st.RebootsSince(now.AddHours(-1)) + " in the last hour (limit " + cfg.RebootsPerHour + ")"
-                              + ", " + st.RebootsSince(now.AddDays(-1)) + " today (limit " + cfg.RebootsPerDay + ")");
+            Console.WriteLine("    auto reboots   " + st.RebootsBetween(now.AddHours(-1), now) + " in the last hour (limit " + cfg.RebootsPerHour + ")"
+                              + ", " + st.RebootsBetween(now.AddDays(-1), now) + " today (limit " + cfg.RebootsPerDay + ")");
             Console.WriteLine("    hangs seen     " + st.HangCount +
                 (st.LastHangUtc == DateTime.MinValue ? "" : ", last " + st.LastHangUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")));
             if (st.LastLadderUtc != DateTime.MinValue)

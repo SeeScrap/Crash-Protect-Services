@@ -27,16 +27,39 @@ namespace CrashProtect
         /// </summary>
         public static string WhyNotKillable(int pid, string expectedName, ICollection<string> neverKill)
         {
+            Process held;
+            string why = TryHold(pid, expectedName, neverKill, out held);
+            if (held != null) held.Dispose();
+            return why;
+        }
+
+        /// <summary>
+        /// Verifies the process and, when it passes, hands back the open handle
+        /// that was verified - still open.
+        ///
+        /// This is the part that matters. Checking a pid, closing it, and opening
+        /// the same number again to kill it leaves a gap: the process can exit in
+        /// between and Windows can hand that number to something else, which the
+        /// name check cannot see if the replacement happens to be another copy of
+        /// the same program. An open handle pins the pid - Windows will not reuse
+        /// a number while a handle to it is held - so verifying and killing
+        /// through one handle closes the gap instead of narrowing it.
+        ///
+        /// On success the caller owns <paramref name="process"/> and must dispose
+        /// it. On refusal it is null.
+        /// </summary>
+        public static string TryHold(int pid, string expectedName, ICollection<string> neverKill,
+                                     out Process process)
+        {
+            process = null;
+
             if (pid <= 4) return "pid " + pid + " is a system pid";
             if (pid == Process.GetCurrentProcess().Id) return "pid " + pid + " is this process";
 
-            string liveName;
+            Process p;
             try
             {
-                using (Process p = Process.GetProcessById(pid))
-                {
-                    liveName = p.ProcessName;
-                }
+                p = Process.GetProcessById(pid);
             }
             catch (ArgumentException)
             {
@@ -46,21 +69,46 @@ namespace CrashProtect
             }
             catch (Exception ex)
             {
-                return "could not read the name of pid " + pid + ": " + Logx.Describe(ex);
+                return "could not open pid " + pid + ": " + Logx.Describe(ex);
             }
 
-            if (!string.Equals(liveName, expectedName, StringComparison.OrdinalIgnoreCase))
+            try
             {
-                return "pid " + pid + " is now '" + liveName + "', not '" + expectedName +
-                       "': the pid was reused";
-            }
+                string liveName;
+                try { liveName = p.ProcessName; }
+                catch (Exception ex)
+                {
+                    p.Dispose();
+                    return "could not read the name of pid " + pid + ": " + Logx.Describe(ex);
+                }
 
-            if (neverKill != null && Contains(neverKill, liveName))
+                if (!string.Equals(liveName, expectedName, StringComparison.OrdinalIgnoreCase))
+                {
+                    p.Dispose();
+                    return "pid " + pid + " is now '" + liveName + "', not '" + expectedName +
+                           "': the pid was reused";
+                }
+
+                if (neverKill != null && Contains(neverKill, liveName))
+                {
+                    p.Dispose();
+                    return "'" + liveName + "' is on the never-kill list";
+                }
+
+                if (p.HasExited)
+                {
+                    p.Dispose();
+                    return "pid " + pid + " exited while it was being checked";
+                }
+
+                process = p;
+                return null;
+            }
+            catch (Exception ex)
             {
-                return "'" + liveName + "' is on the never-kill list";
+                try { p.Dispose(); } catch (Exception) { }
+                return "could not verify pid " + pid + ": " + Logx.Describe(ex);
             }
-
-            return null;
         }
 
         private static bool Contains(ICollection<string> names, string name)

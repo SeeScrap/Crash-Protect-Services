@@ -89,13 +89,13 @@ namespace CrashProtect
 
             if (step == 5)
             {
-                int lastHour = _state.RebootsSince(nowUtc.AddHours(-1));
+                int lastHour = _state.RebootsBetween(nowUtc.AddHours(-1), nowUtc);
                 if (lastHour >= cfg.RebootsPerHour)
                     return Decision.No(string.Format(CultureInfo.InvariantCulture,
                         "already rebooted {0} time(s) in the last hour (limit {1})", lastHour, cfg.RebootsPerHour),
                         Ev.GovernorRateLimit);
 
-                int lastDay = _state.RebootsSince(nowUtc.AddDays(-1));
+                int lastDay = _state.RebootsBetween(nowUtc.AddDays(-1), nowUtc);
                 if (lastDay >= cfg.RebootsPerDay)
                     return Decision.No(string.Format(CultureInfo.InvariantCulture,
                         "already rebooted {0} time(s) today (limit {1})", lastDay, cfg.RebootsPerDay),
@@ -135,10 +135,34 @@ namespace CrashProtect
             StateStore.Save(_state);
         }
 
-        public void NoteReboot(DateTime nowUtc)
+        /// <summary>
+        /// Records a reboot and returns whether the record is durable.
+        ///
+        /// False means the in-memory count moved but the disk did not, so the
+        /// limit will not survive the restart that is about to happen. The caller
+        /// decides what to do about that; it must not be invisible.
+        /// </summary>
+        public bool NoteReboot(DateTime nowUtc)
         {
             _state.RecordReboot(nowUtc);
+            return StateStore.Save(_state);
+        }
+
+        /// <summary>
+        /// Gives back a reboot that was reserved but never happened, because
+        /// Windows refused the request. Without this a refused shutdown would
+        /// still spend the hourly allowance.
+        /// </summary>
+        public void UndoReboot(DateTime stampUtc)
+        {
+            _state.RebootsUtc.Remove(stampUtc);
             StateStore.Save(_state);
+        }
+
+        /// <summary>The kill switch and the boot-loop breaker, asked again, now.</summary>
+        public bool ArmedNow(Config cfg)
+        {
+            return CheckArmed(cfg, DateTime.UtcNow).Allowed;
         }
 
         public void NoteHang(DateTime nowUtc)

@@ -33,8 +33,12 @@ if (-not (Test-Path $csc)) {
     throw "C# compiler not found at $csc. A .NET Framework 4.x installation is required."
 }
 
-if ($Clean -and (Test-Path $bin)) {
-    Remove-Item $bin -Recurse -Force
+. (Join-Path $root 'tools\SafeRemove.ps1')
+if ($Clean) {
+    # Guarded: -Clean plus -OutDir pointed anywhere would otherwise recursively
+    # delete that folder, with no check on what was in it.
+    $bin = Assert-SafeOutputDir -Path $bin -ScriptRoot $root -Purpose 'build output'
+    Reset-OutputDir -Path $bin
 }
 if (-not (Test-Path $bin)) {
     New-Item -ItemType Directory -Path $bin | Out-Null

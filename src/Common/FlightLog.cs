@@ -292,6 +292,11 @@ namespace CrashProtect
         /// <summary>The last <paramref name="count"/> lines across the newest files.</summary>
         public static List<string> Tail(int count)
         {
+            // Nothing sensible to return, and the arithmetic below assumed it
+            // could not happen: all.RemoveRange(0, all.Count - count) with a
+            // negative count asks to remove more items than exist and throws.
+            if (count <= 0) return new List<string>();
+
             var all = new List<string>();
             for (DateTime day = DateTime.Now.Date; day >= DateTime.Now.Date.AddDays(-3); day = day.AddDays(-1))
             {

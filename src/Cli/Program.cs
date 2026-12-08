@@ -77,7 +77,7 @@ namespace CrashProtect
                 }
             }
 
-            return r.DirtyCount > 0 ? 0 : 0;   // reporting tool: findings are not failures
+            return 0;   // reporting tool: findings are not failures
         }
 
         // ---- flight ------------------------------------------------------------

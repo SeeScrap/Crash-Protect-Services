@@ -383,7 +383,7 @@ crashprotect flight [--tail N]
 
 crashprotect selftest
     ตรวจ logic ที่ทดสอบด้วยมือไม่ได้: เพดาน reboot, ตัว parse log, neverKill,
-    การ marshal token ของขั้น reboot  ไม่แตะอะไร (101 checks)
+    การ marshal token ของขั้น reboot  ไม่แตะอะไร (187 checks)
 
 crashprotect selftest --privileged [--agent] [--shutdown] [--gpu <ชื่อการ์ด>]
     ทดสอบ 3 เส้นทางที่ต้องมีสิทธิ์จริง ไม่สั่งอะไรเลยถ้าไม่ระบุว่าจะทดสอบตัวไหน
@@ -580,6 +580,17 @@ src/Cli/               analyze / status / harden / advise / test / flight
 | **AC** | **step 4 ฆ่าตาม PID โดยไม่ตรวจซ้ำ** | แก้แล้ว — เขาจัดไว้ระดับ "ต่ำ" แต่ผมคิดว่าสูงกว่านั้น: step 4 คือขั้นเดียวที่**ทำลายงานที่ยังไม่เซฟ** และ PID ที่ใช้มาจาก GPU sample ก่อนหน้าหลายวินาที Windows แจก PID ซ้ำได้ · `neverKill` เดิมถูกเช็กกับ**ชื่อที่ sample ไว้** ซึ่งไม่ป้องกันอะไรเลยถ้า PID เปลี่ยนเจ้าของ · ย้าย logic ไป `KillGuard` ใน Common (เพื่อให้ `selftest` เรียกได้ เหมือนที่เคยทำกับ Governor/HangDetector) แล้วอ่านชื่อจาก process จริงก่อนฆ่า + เช็ก `neverKill` กับชื่อนั้น |
 | **AD** | `FlightReader.Range` / plural | แก้แล้ว — `Range` เคย `return` ทันทีเมื่อครบ `max` ข้ามการ sort ทำให้ window ที่ยาวเกิน 2000 samples เรียงผิดเมื่อวันนั้นมีไฟล์ sibling · และ `1 WHEA entries` → `1 WHEA entry` |
 | **AE** | `selftest` + mutation หลังรอบนี้ | **131 checks** (จาก 119) · mutation **4 จาก 4 ถูกจับ**: ย้อนบั๊ก WER (2 FAIL), ถอดการเช็กชื่อใน `KillGuard` (2 FAIL), ถอดการเช็ก `neverKill` กับชื่อจริง (1 FAIL), ทำให้ `KillGuard` ปฏิเสธทุกอย่าง (1 FAIL — ตัวนี้สำคัญ เพราะ guard ที่ปฏิเสธหมดคือ step 4 ที่พัง ไม่ใช่ step 4 ที่ปลอดภัย) |
+| **BA** | **รีวิวจากคนนอก รอบ 2 (7 ธ.ค.)** | คุณภาพสูงกว่ารอบแรกมาก มี file:line และ reproduction จริง · ตรวจกับโค้ดเองแล้ว **จริงเกือบทุกข้อที่ตรวจสอบได้** แก้ไป 13 จุด |
+| **BB** | **🔴 C1 — rollback.json เขียน HKLM ที่ไหนก็ได้** | แก้แล้ว — `Rollback()` รับ `key`/`name` จากไฟล์ตรง ๆ เช็กแค่ไม่ว่าง ไฟล์อยู่ใน ProgramData ที่ user เขียนได้ และ rollback รันด้วยสิทธิ์ admin ตอน uninstall → **อะไรก็ตามที่รันในสิทธิ์ผู้ใช้ รอให้คุณ uninstall แล้วได้เขียน HKLM ด้วยสิทธิ์ admin** · ไม่ต้องมีบัญชีที่สอง · แก้ด้วย allowlist 8 รายการจาก `Items()` ไม่ต้องแตะ ACL |
+| **BC** | **🔴 C4 — recursive delete ไม่มี guard** | แก้แล้ว — `Remove-Item -Recurse -Force` 6 จุดใน `build.ps1`/`Package.ps1`/`Release.ps1` รับ path จาก caller โดยไม่ตรวจ `.\Release.ps1 -OutDir .` ลบทั้ง repo ได้ · เพิ่ม `tools\SafeRemove.ps1` ปฏิเสธ drive root, โฟลเดอร์โปรเจกต์, Program Files, ProgramData, Desktop, reparse point และโฟลเดอร์ที่มีของอยู่แต่ไม่มี marker · ทดสอบ 8 เคสอันตราย ปฏิเสธครบ |
+| **BD** | **C3 — TOCTOU ตอนฆ่า process** | แก้แล้ว — เดิมตรวจแล้วปิด handle แล้วเปิด PID ใหม่เพื่อฆ่า · `KillGuard.TryHold` คืน handle ที่ตรวจแล้วโดยยังเปิดอยู่ Windows ไม่ reuse PID ขณะมี handle ค้าง → ปิดช่องแทนที่จะแค่ทำให้แคบลง · เพิ่ม `WaitForExit` + ยืนยันว่าตายจริง |
+| **BE** | **R1 — reboot ไม่ fail closed** | แก้แล้ว — `StateStore.Save` คืน `void` และกลืน exception ทุกตัว ถ้าเขียน `state.json` ไม่ได้ เครื่องจะ reboot แล้วกลับมาพร้อมประวัติว่าง = เพดาน/ชั่วโมงหายตอนที่ต้องการที่สุด · ตอนนี้ **จองโควตาก่อน ถ้าเขียนไม่ลงดิสก์จะไม่ reboot** และคืนโควตาถ้า Windows ปฏิเสธ |
+| **BF** | **R3 — เช็กเบรกฉุกเฉินติดกับการกระทำ** | แก้แล้ว — เพิ่ม `ArmedNow()` เรียกทันทีก่อน `p.Kill()` ของ step 4, ก่อน `InitiateSystemShutdownEx` และ **ก่อน fallback `NtShutdownSystem`** ซึ่งเดิมหลุดการตรวจทั้งหมด |
+| **BG** | **R5 R6 R4 R10 — config/state validation** | แก้แล้ว — `waitSeconds` clamp 1-3600 (เดิมรับ `int.MaxValue` = จอดบันไดไว้ 68 ปี) · `RebootsBetween` มีขอบบน (เดิม timestamp อนาคต 1 รายการปิดการ reboot อัตโนมัติถาวร) · `neverKill` ผิดชนิดถูกปฏิเสธ (เดิม `"neverKill": "dwm"` **ลบการป้องกันทั้งหมด**) · `ConfigWatcher` เทียบ SHA-256 ของเนื้อหา (เดิมดู mtime+ขนาด และ `Observe`/`Recover` ยาว 7 ตัวเท่ากัน) |
+| **BH** | **R11 R8 N1 N2 N3** | แก้แล้ว — `Tail(count<=0)` คืนลิสต์ว่างแทนโยน exception · `SessionContaining` ตรวจแบบ strict ก่อนค่อยใช้ lead 90 วินาที (เดิมเหตุการณ์ใน 90 วินาทีสุดท้ายของ session ถูกยกไปให้ boot ถัดไป) · `return r.DirtyCount > 0 ? 0 : 0` · README 101→187 · dispose base registry key |
+| **BI** | `selftest` + mutation หลังรอบนี้ | **187 checks** (จาก 131) · mutation **ทุกตัวถูกจับ** รวมถึงตัวที่รายงานพิสูจน์ว่าหลุด: **กลับเงื่อนไข `DISABLE` → 6 FAIL** (เดิมผ่านหมด 131 checks) · ถอด allowlist จาก loop ที่เขียน registry → 7 FAIL · ถอด guard `Tail` → selftest ตายด้วย `ArgumentException` · ถอด clamp/ขอบบน/ตรวจชนิด → FAIL ทุกตัว |
+| **BJ** | **สองรอบที่ test ของผมเองตื้นไป** | ครั้งแรกทดสอบ `IsManaged()` ตรง ๆ แต่ไม่ได้ทดสอบว่า `Rollback()` เรียกใช้ → mutation ที่ลบการเรียกออกรอด · แก้โดยแยก loop ให้รับ writer/deleter เป็น argument แล้วทดสอบด้วย fake ที่บันทึกว่าอะไรจะถึง registry บ้าง · ครั้งที่สองไม่มี test ของ `Tail` เลย |
+
 | **J+** | `selftest` หลังแก้ | ผ่าน — **119 checks** (จาก 107) และ **mutation test 5 จาก 5 ถูกจับได้**: ถอด pump guard (2 FAIL), ย้าย guard ไปหลัง `StuckInsideProbe` (1 FAIL), ถอด corroboration (1 FAIL), วัด lead เทียบนาฬิกาแทนเทียบ `LastGood` (2 FAIL), ถอด `explained` gate (2 FAIL) |
 
 > **ลำดับของ guard เป็นเรื่องความถูกต้อง ไม่ใช่สไตล์** — `PumpAlive` ต้องเช็ก**ก่อน** `StuckInsideProbe`

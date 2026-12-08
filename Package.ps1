@@ -50,7 +50,9 @@ foreach ($exe in @('CrashProtectSvc.exe', 'CrashProtectAgent.exe', 'crashprotect
 Ok "binaries present"
 
 # --- lay out the package ----------------------------------------------------
-if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+. (Join-Path $root 'tools\SafeRemove.ps1')
+$dest = Assert-SafeOutputDir -Path $dest -ScriptRoot $root -Purpose 'package output'
+Reset-OutputDir -Path $dest
 New-Item -ItemType Directory -Force -Path (Join-Path $dest 'bin') | Out-Null
 
 $wanted = @('.exe', '.dll', '.pdb', '.json')

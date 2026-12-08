@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 
 namespace CrashProtect
 {
@@ -42,6 +43,12 @@ namespace CrashProtect
             LockedScreenIsNotAHang();
             SuspendedProcessIsNotAHang();
             KillGuardRefusals();
+            KillSwitchIsChecked();
+            RebootWindowBounds();
+            ConfigValidation();
+            RollbackAllowlist();
+            SessionBoundaries();
+            FlightTailBounds();
             Privileges();
             SessionVerdicts();
             FlightRoundTrip();
@@ -384,6 +391,295 @@ namespace CrashProtect
                     try { child.Dispose(); } catch (Exception) { }
                 }
             }
+        }
+
+        /// <summary>
+        /// The kill switch, which until now nothing tested.
+        ///
+        /// An outside reviewer inverted the DISABLE check in Governor.CheckArmed,
+        /// rebuilt, and this suite still reported every check passing. The brake
+        /// is the one control a person reaches for when the machine is already
+        /// misbehaving; it cannot be the part with no coverage.
+        /// </summary>
+        private static void KillSwitchIsChecked()
+        {
+            Config cfg = Config.Defaults();
+            DateTime now = DateTime.UtcNow;
+
+            string dir = Path.Combine(Path.GetTempPath(), "cp-selftest-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            string savedRoot = Paths.RootOverride;
+            // Put the suite's own sandbox back afterwards, not the real file: the
+            // run ends by asserting that the live state was never the target.
+            string savedState = StateStore.CurrentPath;
+            try
+            {
+                Paths.RootOverride = dir;
+                StateStore.RedirectTo(Path.Combine(dir, "state.json"));
+
+                var gov = new Governor(StateStore.Load());
+
+                Check("with no DISABLE file the ladder is armed", gov.CheckArmed(cfg, now).Allowed);
+                Check("and ArmedNow agrees", gov.ArmedNow(cfg));
+
+                File.WriteAllText(Paths.DisableFile, "");
+                Check("creating DISABLE disarms the ladder", !gov.CheckArmed(cfg, now).Allowed);
+                Check("and ArmedNow sees it immediately", !gov.ArmedNow(cfg));
+                Check("the reason names the file",
+                      gov.CheckArmed(cfg, now).Reason.IndexOf("DISABLE", StringComparison.OrdinalIgnoreCase) >= 0);
+
+                File.Delete(Paths.DisableFile);
+                Check("removing DISABLE arms it again", gov.CheckArmed(cfg, now).Allowed);
+            }
+            finally
+            {
+                Paths.RootOverride = savedRoot;
+                StateStore.RedirectTo(savedState);
+                try { Directory.Delete(dir, true); } catch (Exception) { }
+            }
+        }
+
+        /// <summary>
+        /// A reboot timestamp in the future must not count against the limits.
+        ///
+        /// The old query had a lower bound only, so one such entry satisfied both
+        /// the hourly and the daily window and kept satisfying them - taking the
+        /// automatic reboot away and never giving it back. The comment above the
+        /// old test said it must not count the future; the test never tried one.
+        /// </summary>
+        private static void RebootWindowBounds()
+        {
+            DateTime now = DateTime.UtcNow;
+
+            var st = new WatchdogState();
+            st.RebootsUtc.Add(now.AddMinutes(-10));
+            st.RebootsUtc.Add(now.AddHours(1));      // the future one
+
+            Check("a future reboot is not counted in the last hour",
+                  st.RebootsBetween(now.AddHours(-1), now) == 1);
+            Check("a future reboot is not counted in the last day",
+                  st.RebootsBetween(now.AddDays(-1), now) == 1);
+            Check("the unbounded query still counts it, which is why nothing safety-critical uses it",
+                  st.RebootsSince(now.AddHours(-1)) == 2);
+
+            Check("pruning removes the future entry", st.PruneFuture(now) == 1);
+            Check("and leaves the real one", st.RebootsUtc.Count == 1);
+
+            var edge = new WatchdogState();
+            edge.RebootsUtc.Add(now);
+            Check("a reboot recorded right now still counts",
+                  edge.RebootsBetween(now.AddHours(-1), now) == 1);
+            Check("a few seconds of clock jitter is not treated as the future",
+                  edge.PruneFuture(now.AddSeconds(-2)) == 0);
+        }
+
+        /// <summary>
+        /// Config values that are the wrong shape must not quietly become
+        /// instructions. "neverKill": "dwm" used to clear every soft protection,
+        /// and waitSeconds accepted int.MaxValue, which parked the ladder for
+        /// sixty-eight years on whichever rung it had reached.
+        /// </summary>
+        private static void ConfigValidation()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "cp-selftest-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string f = Path.Combine(dir, "config.json");
+
+                File.WriteAllText(f, "{\"neverKill\": \"dwm\"}");
+                Check("a string where neverKill wants a list keeps the defaults",
+                      Config.Load(f).NeverKill.Contains("dwm"));
+
+                File.WriteAllText(f, "{\"neverKill\": null}");
+                Check("null for neverKill keeps the defaults", Config.Load(f).NeverKill.Contains("dwm"));
+
+                File.WriteAllText(f, "{\"neverKill\": {}}");
+                Check("an object for neverKill keeps the defaults", Config.Load(f).NeverKill.Contains("dwm"));
+
+                File.WriteAllText(f, "{\"neverKill\": []}");
+                Config empty = Config.Load(f);
+                Check("an explicit empty list still means what it says", !empty.NeverKill.Contains("dwm"));
+                Check("and the kill floor survives it", empty.NeverKill.Contains("lsass"));
+
+                File.WriteAllText(f, "{\"ladder\":{\"step1_beepAndLog\":{\"waitSeconds\":2147483647}}}");
+                Check("waitSeconds is clamped at the top",
+                      Config.Load(f).Step1BeepAndLog.WaitSeconds == LadderStepConfig.MaxWaitSeconds);
+
+                File.WriteAllText(f, "{\"ladder\":{\"step1_beepAndLog\":{\"waitSeconds\":-5}}}");
+                Check("and at the bottom",
+                      Config.Load(f).Step1BeepAndLog.WaitSeconds == LadderStepConfig.MinWaitSeconds);
+
+                // The reload that metadata missed: Observe and Recover are the same
+                // length, so a mode switch leaves the file byte-count unchanged.
+                File.WriteAllText(f, "{\"mode\":\"Observe\"}");
+                DateTime stamp = File.GetLastWriteTimeUtc(f);
+                var watcher = new ConfigWatcher(f);
+                Check("the watcher starts on what the file says", watcher.Current.Mode == WatchdogMode.Observe);
+
+                File.WriteAllText(f, "{\"mode\":\"Recover\"}");
+                File.SetLastWriteTimeUtc(f, stamp);   // same length, same timestamp
+                Check("a same-length edit with an unchanged timestamp is still noticed", watcher.Refresh());
+                Check("and the new mode is the one in the file", watcher.Current.Mode == WatchdogMode.Recover);
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch (Exception) { }
+            }
+        }
+
+        /// <summary>
+        /// rollback.json is writable by anyone who can write ProgramData, and
+        /// rollback runs elevated. Only the values this program manages may be
+        /// touched, whatever the file says.
+        /// </summary>
+        private static void RollbackAllowlist()
+        {
+            Check("a value Crash_protect hardens is managed",
+                  Hardening.IsManaged(@"SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled"));
+            Check("one it only touches with -Tdr is still managed",
+                  Hardening.IsManaged(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "TdrDelay"));
+            Check("one it only touches with -NoFastStartup is still managed",
+                  Hardening.IsManaged(@"SYSTEM\CurrentControlSet\Control\Session Manager\Power", "HiberbootEnabled"));
+            Check("case does not matter",
+                  Hardening.IsManaged(@"system\currentcontrolset\control\crashcontrol", "crashdumpenabled"));
+
+            Check("disabling UAC is not something it manages",
+                  !Hardening.IsManaged(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA"));
+            Check("nor a service's ImagePath",
+                  !Hardening.IsManaged(@"SYSTEM\CurrentControlSet\Services\AnyService", "ImagePath"));
+            Check("nor the right key with the wrong value name",
+                  !Hardening.IsManaged(@"SYSTEM\CurrentControlSet\Control\CrashControl", "SomethingElse"));
+            Check("nor an empty key", !Hardening.IsManaged("", "CrashDumpEnabled"));
+            Check("nor an empty name",
+                  !Hardening.IsManaged(@"SYSTEM\CurrentControlSet\Control\CrashControl", ""));
+            Check("nor null", !Hardening.IsManaged(null, null));
+
+            // The decision Rollback actually makes, not just the lookup behind it.
+            // Testing only IsManaged let a mutation that deleted the check from
+            // the caller pass the whole suite.
+            var ok = new Dictionary<string, object>();
+            ok["key"] = @"SYSTEM\CurrentControlSet\Control\CrashControl";
+            ok["name"] = "CrashDumpEnabled";
+            ok["had"] = true;
+            ok["value"] = 3;
+            Check("a genuine entry is rolled back", Hardening.WhyNotRollbackable(ok) == null);
+
+            var uac = new Dictionary<string, object>();
+            uac["key"] = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+            uac["name"] = "EnableLUA";
+            uac["had"] = true;
+            uac["value"] = 0;
+            Check("an entry that would disable UAC is refused",
+                  Hardening.WhyNotRollbackable(uac) != null);
+
+            var del = new Dictionary<string, object>();
+            del["key"] = @"SYSTEM\CurrentControlSet\Services\Dnscache";
+            del["name"] = "ImagePath";
+            del["had"] = false;
+            Check("an entry that would delete another service's ImagePath is refused",
+                  Hardening.WhyNotRollbackable(del) != null);
+
+            var blank = new Dictionary<string, object>();
+            blank["key"] = "";
+            blank["name"] = "";
+            Check("an entry with no key or name is refused", Hardening.WhyNotRollbackable(blank) != null);
+            Check("a null entry is refused", Hardening.WhyNotRollbackable(null) != null);
+
+            // And the loop that acts on them: a writer and a remover that only
+            // record what they were asked to do, so the test sees exactly what
+            // would have reached the registry.
+            var written = new List<string>();
+            var deleted = new List<string>();
+            Action<string, string, int> fakeWrite = delegate(string k, string n, int v)
+            {
+                written.Add(k + "|" + n + "|" + v.ToString(CultureInfo.InvariantCulture));
+            };
+            Action<string, string> fakeDelete = delegate(string k, string n) { deleted.Add(k + "|" + n); };
+
+            int[] counts = Hardening.ApplyRollbackEntries(new object[] { ok, uac, del, blank }, fakeWrite, fakeDelete);
+
+            Check("only the genuine entry was written", written.Count == 1);
+            Check("and it was the one Crash_protect manages",
+                  written.Count == 1 && written[0].IndexOf("CrashDumpEnabled", StringComparison.Ordinal) >= 0);
+            Check("nothing was deleted", deleted.Count == 0);
+            Check("the UAC entry never reached the registry",
+                  written.Find(delegate(string w) { return w.IndexOf("EnableLUA", StringComparison.Ordinal) >= 0; }) == null);
+            Check("the ImagePath deletion never reached the registry",
+                  deleted.Find(delegate(string w) { return w.IndexOf("ImagePath", StringComparison.Ordinal) >= 0; }) == null);
+            Check("the three bad entries were counted as refused", counts[2] == 3);
+            Check("and one was restored", counts[0] == 1);
+        }
+
+        /// <summary>
+        /// FlightReader.Tail with a count of zero or less. RemoveRange(0, count+1)
+        /// on a list that short throws, and nothing here used to ask.
+        /// </summary>
+        private static void FlightTailBounds()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "cp-selftest-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            string savedRoot = Paths.RootOverride;
+            try
+            {
+                Paths.RootOverride = dir;
+                Directory.CreateDirectory(Paths.FlightDir);
+
+                string today = Paths.FlightFileFor(DateTime.Now);
+                var sb = new System.Text.StringBuilder();
+                for (int i = 0; i < 5; i++)
+                {
+                    var s2 = new FlightSample();
+                    s2.Utc = DateTime.UtcNow.AddSeconds(-5 + i);
+                    s2.ProbeSeq = i;
+                    sb.AppendLine(s2.ToJsonLine());
+                }
+                File.WriteAllText(today, sb.ToString());
+
+                Check("Tail(0) returns nothing instead of throwing", FlightReader.Tail(0).Count == 0);
+                Check("Tail(-1) returns nothing instead of throwing", FlightReader.Tail(-1).Count == 0);
+                Check("Tail(int.MinValue) returns nothing instead of throwing",
+                      FlightReader.Tail(int.MinValue).Count == 0);
+                Check("Tail(1) returns one line", FlightReader.Tail(1).Count == 1);
+                Check("Tail(3) returns three", FlightReader.Tail(3).Count == 3);
+                Check("asking for more than exists returns what exists",
+                      FlightReader.Tail(500).Count == 5);
+                Check("Tail(1) returns the newest line",
+                      FlightReader.Tail(1)[0].IndexOf("\"seq\":4", StringComparison.Ordinal) >= 0);
+            }
+            finally
+            {
+                Paths.RootOverride = savedRoot;
+                try { Directory.Delete(dir, true); } catch (Exception) { }
+            }
+        }
+
+        /// <summary>
+        /// An event in the last 90 seconds of a session belongs to that session,
+        /// not to the boot that follows it.
+        /// </summary>
+        private static void SessionBoundaries()
+        {
+            var r = new AnalysisResult();
+
+            var one = new BootSession();
+            one.StartLocal = new DateTime(2026, 12, 1, 10, 0, 0);
+            one.EndLocal = new DateTime(2026, 12, 1, 11, 0, 0);
+            r.Sessions.Add(one);
+
+            var two = new BootSession();
+            two.StartLocal = new DateTime(2026, 12, 1, 11, 0, 0);
+            two.EndLocal = new DateTime(2026, 12, 1, 12, 0, 0);
+            r.Sessions.Add(two);
+
+            Check("an event 50s before a session ends belongs to that session",
+                  Analyzer.SessionContainingForTest(r, one.EndLocal.Value.AddSeconds(-50)) == one);
+            Check("an event in the middle belongs to its session",
+                  Analyzer.SessionContainingForTest(r, new DateTime(2026, 12, 1, 10, 30, 0)) == one);
+            Check("an event just after a session starts belongs to it",
+                  Analyzer.SessionContainingForTest(r, two.StartLocal.AddSeconds(1)) == two);
+            Check("the boot burst just before a session start still attaches to it",
+                  Analyzer.SessionContainingForTest(r, one.StartLocal.AddSeconds(-30)) == one);
         }
 
         private static LiveKernelIncident Find(List<LiveKernelIncident> list, string dump)

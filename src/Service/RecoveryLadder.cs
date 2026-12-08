@@ -328,9 +328,18 @@ namespace CrashProtect
 
             try
             {
+                if (!_gov.ArmedNow(cfg))
+                {
+                    o.Succeeded = false;
+                    o.Detail = "nothing was killed: the kill switch appeared before the process was terminated";
+                    Logx.Event(Sev.Warn, Ev.LadderStep4, "step 4: " + o.Detail);
+                    return o;
+                }
+
                 // Confirm the pid still belongs to what was sampled, immediately
                 // before killing it. See KillGuard for why a pid alone is not enough.
-                string refuse = KillGuard.WhyNotKillable(target.Pid, target.Name, cfg.NeverKill);
+                Process victim;
+                string refuse = KillGuard.TryHold(target.Pid, target.Name, cfg.NeverKill, out victim);
                 if (refuse != null)
                 {
                     o.Succeeded = false;
@@ -339,10 +348,23 @@ namespace CrashProtect
                     return o;
                 }
 
-                using (Process p = Process.GetProcessById(target.Pid))
+                // Killed through the handle that was verified, never by looking the
+                // pid up again - see KillGuard.TryHold.
+                using (victim)
                 {
                     Logx.Event(Sev.Warn, Ev.LadderStep4, "step 4: killing " + who);
-                    p.Kill();
+                    victim.Kill();
+                    try { victim.WaitForExit(5000); } catch (Exception) { }
+
+                    bool gone;
+                    try { gone = victim.HasExited; } catch (Exception) { gone = false; }
+                    if (!gone)
+                    {
+                        o.Succeeded = false;
+                        o.Detail = "asked " + who + " to exit, but it is still running after 5s";
+                        Logx.Event(Sev.Warn, Ev.LadderStep4, "step 4: " + o.Detail);
+                        return o;
+                    }
                 }
                 o.Succeeded = true;
                 o.Detail = "killed " + who;
@@ -393,13 +415,43 @@ namespace CrashProtect
             // the limit is one looser. Both calls return before Windows starts tearing
             // services down, and a loose limit is far less harmful than a false one.
 
+            // Reserve the slot first, and refuse to reboot if the reservation
+            // cannot be written down.
+            //
+            // The old order called the shutdown API and recorded afterwards, on
+            // the reasoning that a refused call should not spend the allowance.
+            // That is true, and it is handled below by giving the slot back. What
+            // it missed is the other direction: if state.json cannot be written -
+            // disk full, permissions, anything - the reboot still happened and
+            // came back with an empty history, so the per-hour limit was gone
+            // exactly when it mattered. An unrecorded reboot is the first step of
+            // a loop, so the right answer is not to take it.
+            DateTime stamp = DateTime.UtcNow;
+            if (!_gov.NoteReboot(stamp))
+            {
+                o.Succeeded = false;
+                o.Detail = "the reboot was NOT requested: its record could not be saved to " +
+                           StateStore.CurrentPath + ", so the per-hour limit would not survive the restart";
+                Logx.Error("step 5: " + o.Detail);
+                return o;
+            }
+
+            // The brake, read again with nothing between this and the call.
+            if (!_gov.ArmedNow(cfg))
+            {
+                _gov.UndoReboot(stamp);
+                o.Succeeded = false;
+                o.Detail = "the reboot was called off: the kill switch appeared before the request was made";
+                Logx.Event(Sev.Warn, Ev.LadderStep5, "step 5: " + o.Detail);
+                return o;
+            }
+
             bool ok = Native.InitiateSystemShutdownExW(null,
                 "Crash_protect: the desktop stopped responding and recovery did not succeed. Restarting cleanly.",
                 0, true, true, Native.SHUTDOWN_REASON);
 
             if (ok)
             {
-                _gov.NoteReboot(DateTime.UtcNow);
                 o.Succeeded = true;
                 o.Terminal = true;
                 o.Detail = "InitiateSystemShutdownEx accepted the request";
@@ -409,19 +461,33 @@ namespace CrashProtect
             int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
             Logx.Error("InitiateSystemShutdownEx failed, win32 " + err + "; falling back to NtShutdownSystem");
 
+            // The documented path refused. Ask the brake once more before reaching
+            // for the undocumented one - this is the last point at which stopping
+            // is still possible.
+            if (!_gov.ArmedNow(cfg))
+            {
+                _gov.UndoReboot(stamp);
+                o.Succeeded = false;
+                o.Detail = "the fallback reboot was called off: the kill switch appeared after the first request failed";
+                Logx.Event(Sev.Warn, Ev.LadderStep5, "step 5: " + o.Detail);
+                return o;
+            }
+
             // Last resort. Still an orderly kernel shutdown - caches are flushed -
             // but it does not wait for services, so it is only reached when the
             // documented path has already refused.
             int nt = Native.NtShutdownSystem(Native.SHUTDOWN_ACTION.ShutdownReboot);
             if (nt == 0)
             {
-                _gov.NoteReboot(DateTime.UtcNow);
                 o.Succeeded = true;
                 o.Terminal = true;
                 o.Detail = "NtShutdownSystem accepted the request";
             }
             else
             {
+                // Nothing is going to reboot, so give the reserved slot back
+                // rather than spending the hourly allowance on a refusal.
+                _gov.UndoReboot(stamp);
                 o.Succeeded = false;
                 o.Detail = "both shutdown paths refused (win32 " + err + ", nt 0x" + nt.ToString("x8") + "). " +
                            "The kernel is no longer scheduling our requests - use Right-Ctrl + Scroll Lock twice.";

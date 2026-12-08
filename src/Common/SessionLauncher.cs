@@ -112,7 +112,11 @@ namespace CrashProtect
                     {
                         try
                         {
-                            if (active == 0xFFFFFFFF || p.SessionId == (int)active) return true;
+                            // No active console session is not permission to count
+                            // an agent in some other session as the one we need -
+                            // the same mistake Step 2 made when it read 0xFFFFFFFF
+                            // as "matches everything".
+                            if (active != 0xFFFFFFFF && p.SessionId == (int)active) return true;
                         }
                         catch (Exception) { }
                     }
